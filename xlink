@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Read public X posts via FxTwitter and optionally extract media."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.error import URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+POST_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+POST_PATH = re.compile(r"/([A-Za-z0-9_]+)/status/([0-9]+)(?:/(?:photo|video)/[0-9]+)?/?$")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def open_url(url, timeout):
+    request = Request(url, headers={"User-Agent": "xlink/0.1.0"})
+    return build_opener(NoRedirect()).open(request, timeout=timeout)
+
+
+def post_id(url):
+    parts = urlsplit(url)
+    path = parts.path
+    if path.startswith("/i/web/status/"):
+        path = path.replace("/i/web/status/", "/i/status/", 1)
+    match = POST_PATH.fullmatch(path)
+    if parts.scheme not in {"http", "https"} or parts.netloc.lower() not in POST_HOSTS or not match:
+        raise ValueError("expected an X or Twitter status URL")
+    return match.groups()
+
+
+def fetch(url, dest, host):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.netloc.lower() != host:
+        raise ValueError("unexpected media host or protocol")
+    try:
+        with open_url(url, timeout=120) as response, dest.open("wb") as output:
+            shutil.copyfileobj(response, output)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+
+
+def capture_video(path, frame_count, audio):
+    failed = False
+    input_args = ["-protocol_whitelist", "file", "-f", "mov", "-i", str(path)]
+    if audio:
+        mp3 = path.with_suffix(".mp3")
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", *input_args,
+             "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2", str(mp3)],
+            timeout=120,
+        )
+        if result.returncode == 0 and mp3.is_file():
+            print(f"audio: {mp3}")
+        else:
+            print("xlink: audio extraction failed", file=sys.stderr)
+            failed = True
+
+    if frame_count:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", *input_args,
+             "-show_entries", "format=duration", "-of", "csv=p=0"],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        duration = float(probe.stdout.strip())
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("video has no usable duration")
+        for index in range(frame_count):
+            timestamp = duration * (index + 0.5) / frame_count
+            frame = path.with_name(f"{path.stem}_f{index + 1:02d}.jpg")
+            result = subprocess.run(
+                ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{timestamp:.6f}",
+                 *input_args, "-frames:v", "1", "-vf", "scale=640:-2",
+                 "-update", "1", str(frame)],
+                timeout=60,
+            )
+            if result.returncode == 0 and frame.is_file():
+                print(f"frame {index + 1}/{frame_count} @{timestamp:.1f}s: {frame}")
+            else:
+                print(f"xlink: frame {index + 1}/{frame_count} extraction failed", file=sys.stderr)
+                failed = True
+    return failed
+
+
+def capture_media(status, media, frame_count, audio, output_dir):
+    directory = None
+    failed = False
+    for index, attachment in enumerate(media):
+        kind = attachment.get("type")
+        photo = kind == "photo" and frame_count
+        video = kind in {"video", "gif"} and (frame_count or audio)
+        if not (photo or video):
+            continue
+        try:
+            url = attachment.get("url")
+            if not url:
+                raise ValueError("missing media URL")
+            if directory is None:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                directory = Path(tempfile.mkdtemp(prefix=f"x-{status}-", dir=output_dir))
+            if photo:
+                parts = urlsplit(url)
+                extension = parse_qs(parts.query).get("format", [""])[0]
+                extension = extension or Path(parts.path).suffix.lstrip(".").lower()
+                if extension not in {"jpg", "jpeg", "png", "webp", "gif"}:
+                    extension = "jpg"
+                path = directory / f"photo{index}.{extension}"
+                fetch(url, path, "pbs.twimg.com")
+                print(f"photo: {path}")
+            else:
+                path = directory / f"video{index}.mp4"
+                fetch(url, path, "video.twimg.com")
+                failed |= capture_video(path, frame_count, audio)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"xlink: {kind} {index + 1}: {type(exc).__name__}", file=sys.stderr)
+            failed = True
+    return failed
+
+
+def read(url, frame_count, audio, output_dir):
+    handle, status = post_id(url)
+    with open_url(f"https://api.fxtwitter.com/{handle}/status/{status}", timeout=20) as response:
+        data = json.load(response)
+    tweet = data.get("tweet") if isinstance(data, dict) else None
+    if not isinstance(tweet, dict) or not tweet:
+        raise ValueError("FxTwitter returned no post")
+    author = tweet.get("author") or {}
+    lines = [f"== {author.get('name')} @{author.get('screen_name')} "
+             f"{tweet.get('created_at')}  {url}", tweet.get("text") or ""]
+    quote = tweet.get("quote") or {}
+    if quote:
+        lines.append(f"--- quoting @{(quote.get('author') or {}).get('screen_name')}: "
+                     f"{quote.get('text')}")
+    media = (tweet.get("media") or {}).get("all") or []
+    if media:
+        lines.append("media: " + ", ".join(item.get("type") or "?" for item in media))
+    if tweet.get("article"):
+        lines.append("article: " + json.dumps(tweet["article"])[:1500])
+    print(CONTROL.sub("", "\n".join(lines)))
+    return capture_media(status, media, frame_count, audio, output_dir)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--frames", type=int, default=0, metavar="N",
+                        help="save photos and sample N evenly spaced JPEG frames per video")
+    parser.add_argument("--audio", action="store_true", help="extract MP3 audio from videos")
+    parser.add_argument("--output-dir", type=Path, default=Path("xlink-media"),
+                        help="media destination (default: ./xlink-media)")
+    parser.add_argument("urls", nargs="*", metavar="URL")
+    args = parser.parse_args()
+    if args.frames < 0:
+        parser.error("--frames must be nonnegative")
+    if not args.urls:
+        parser.print_help()
+    failed = False
+    for index, url in enumerate(args.urls):
+        if index:
+            print()
+        try:
+            failed |= read(url, args.frames, args.audio, args.output_dir.expanduser().resolve())
+        except URLError as exc:
+            print(f"xlink: post {index + 1}: FxTwitter request failed ({type(exc).__name__})",
+                  file=sys.stderr)
+            failed = True
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+            print(f"xlink: post {index + 1}: {detail}", file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
